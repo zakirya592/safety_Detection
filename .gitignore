@@ -10,3 +10,7 @@ archive/
 videos/
 runs/detect/predict*/
 logs/
+.screenshot/
+.screenshot_history/
+.test_all_uploads/
+.test_all_uploads_history/

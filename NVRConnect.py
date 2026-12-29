@@ -143,10 +143,19 @@ PPE_INPUT_SIZE = 640
 # gloves/goggles are small — match glovesgoogle.py (full frame + larger imgsz)
 BOOTS_INPUT_SIZE = 960
 PPE_ITEM_CONFIDENCE = 0.20
-# Distant hands often score ~0.05–0.08; keep low but only after person association.
+# Collect glove/goggle candidates from this conf up…
 BOOTS_ITEM_CONFIDENCE = 0.21
-# Extra pad when linking glove/goggle boxes to a person (hands sit beside/below body).
-BOOTS_ASSOC_PAD = 1.20
+# …but only treat no_glove / no_goggles as a violation at this stronger score.
+# Weak hits (~0.22–0.23) are often light gloves or unreadable hands.
+MIN_NO_GLOVE_CONF = 0.35
+# Hands sit beside/below the body; keep a modest pad, not the old 1.20 spill.
+BOOTS_ASSOC_PAD = 0.45
+GLOVE_LABELS = {"glove", "no_glove"}
+# Person must be large enough for hands to be readable.
+HANDS_MIN_PERSON_HEIGHT = 110
+HANDS_MIN_PERSON_WIDTH = 42
+# Hand band starts below the chest so head/torso hits are ignored.
+HAND_BAND_TOP_RATIO = 0.28
 # A close person whose head is in frame, with no Hardhat class from v3.2.
 # This camera view does not make the model emit NO-Hardhat on its own.
 # Only invent NO-Hardhat for stronger person scores (avoids railing FPs).
@@ -504,6 +513,54 @@ def _item_belongs_to_person(item_box, person_box):
     return containment_ratio(item_box, person_box) >= ITEM_CONTAINMENT_THRESHOLD
 
 
+def _hands_usable(person_box, frame_shape=None):
+    """True when the person is large enough and the hand band is in frame."""
+    x1, y1, x2, y2 = person_box
+    ph = y2 - y1
+    pw = x2 - x1
+    if ph < HANDS_MIN_PERSON_HEIGHT or pw < HANDS_MIN_PERSON_WIDTH:
+        return False
+    if frame_shape is None:
+        return True
+    frame_h = frame_shape[0]
+    hand_top = y1 + int(ph * HAND_BAND_TOP_RATIO)
+    if hand_top >= frame_h - 2:
+        return False
+    visible_bottom = min(y2, frame_h)
+    if (visible_bottom - max(hand_top, 0)) < ph * 0.35:
+        return False
+    return True
+
+
+def _in_hand_band(item_box, person_box):
+    """Keep glove hits that sit on this person's hands, not the head/chest."""
+    px1, py1, px2, py2 = person_box
+    ph = max(1, py2 - py1)
+    cy = (item_box[1] + item_box[3]) / 2.0
+    hand_top = py1 + ph * HAND_BAND_TOP_RATIO
+    hand_bot = py2 + ph * 0.22
+    return hand_top <= cy <= hand_bot
+
+
+def _boots_assoc_box(person_box, frame_shape, label):
+    if frame_shape is None:
+        return person_box
+    return _expand_box(person_box, frame_shape, BOOTS_ASSOC_PAD)
+
+
+def _boots_item_matches_person(item, person_box, frame_shape=None):
+    label = item["label"]
+    assoc_box = _boots_assoc_box(person_box, frame_shape, label)
+    if not _item_belongs_to_person(item["box"], assoc_box):
+        return False
+    if label in GLOVE_LABELS:
+        if not _hands_usable(person_box, frame_shape):
+            return False
+        if not _in_hand_band(item["box"], person_box):
+            return False
+    return True
+
+
 def _filter_boots_to_persons(boots_items, person_detections, frame_shape=None):
     """Keep glove/goggle hits only when they belong to a real Person box."""
     if not person_detections or not boots_items:
@@ -516,10 +573,7 @@ def _filter_boots_to_persons(boots_items, person_detections, frame_shape=None):
             continue
         matched = False
         for person in person_detections:
-            person_box = person["box"]
-            if frame_shape is not None:
-                person_box = _expand_box(person_box, frame_shape, BOOTS_ASSOC_PAD)
-            if _item_belongs_to_person(item["box"], person_box):
+            if _boots_item_matches_person(item, person["box"], frame_shape):
                 matched = True
                 break
         if matched:
@@ -536,19 +590,18 @@ def classify_person_ppe(person_box, item_detections, frame_shape=None, person_co
     """
     if frame_shape is not None:
         assoc_box = _expand_box(person_box, frame_shape, PERSON_ASSOC_PAD)
-        boots_assoc_box = _expand_box(person_box, frame_shape, BOOTS_ASSOC_PAD)
     else:
         assoc_box = person_box
-        boots_assoc_box = person_box
 
     # Best confidence per canonical label for this person
     best_conf = {}
     matched_items = []
     for item in item_detections:
         label = item["label"]
-        # Hands often sit beside/below the body — use a wider pad for gloves/goggles
-        use_box = boots_assoc_box if label in BOOTS_ITEM_LABELS else assoc_box
-        if not _item_belongs_to_person(item["box"], use_box):
+        if label in BOOTS_ITEM_LABELS:
+            if not _boots_item_matches_person(item, person_box, frame_shape):
+                continue
+        elif not _item_belongs_to_person(item["box"], assoc_box):
             continue
         matched_items.append(item)
         conf = float(item.get("confidence") or 0.0)
@@ -566,21 +619,33 @@ def classify_person_ppe(person_box, item_detections, frame_shape=None, person_co
         if "Hardhat" not in best_conf and "NO-Hardhat" not in best_conf:
             best_conf["NO-Hardhat"] = 0.0
 
-    # Helmet: the higher score wins. NO-Hardhat alarms only when it beats Hardhat.
-    # Vest / gloves / goggles: a negative class still wins when both fire.
-    if "Hardhat" in best_conf and "NO-Hardhat" in best_conf:
-        if best_conf["Hardhat"] >= best_conf["NO-Hardhat"]:
-            best_conf.pop("NO-Hardhat", None)
-        else:
-            best_conf.pop("Hardhat", None)
+    # Drop weak no_glove / no_goggles (light gloves / unreadable hands ~0.22–0.23)
+    for neg in ("no_glove", "no_goggles"):
+        if neg in best_conf and best_conf[neg] < MIN_NO_GLOVE_CONF:
+            best_conf.pop(neg, None)
 
-    pairs = [
-        ("Safety Vest", "NO-Safety Vest"),
-        ("Mask", "NO-Mask"),
+    # Hands not readable: do not invent or keep a glove violation.
+    if not _hands_usable(person_box, frame_shape):
+        best_conf.pop("no_glove", None)
+
+    # Helmet / gloves / goggles: higher score wins when both fire.
+    score_pairs = [
+        ("Hardhat", "NO-Hardhat"),
         ("glove", "no_glove"),
         ("goggles", "no_goggles"),
     ]
-    for pos, neg in pairs:
+    for pos, neg in score_pairs:
+        if pos in best_conf and neg in best_conf:
+            if best_conf[pos] >= best_conf[neg]:
+                best_conf.pop(neg, None)
+            else:
+                best_conf.pop(pos, None)
+
+    # Vest / mask: an explicit miss still wins when both fire.
+    for pos, neg in (
+        ("Safety Vest", "NO-Safety Vest"),
+        ("Mask", "NO-Mask"),
+    ):
         if neg in best_conf:
             best_conf.pop(pos, None)
 
@@ -733,7 +798,6 @@ from nvr_config import (
 )
 
 CAMERA_LOCATIONS = {config["name"]: config.get("location", "Unknown") for config in CAMERA_CONFIGS}
-CAMERA_BY_NAME = {config["name"]: config for config in CAMERA_CONFIGS}
 
 
 def draw_person_box(annotated, box, status, confidence, track_id=None):
@@ -860,14 +924,8 @@ def process_frame(frame, camera_name, frame_count, person_tracker):
     if violating_persons:
         alarm.play()
         print(f"Violations: {[p['label'] for p in violating_persons]}")
-        cam_cfg = CAMERA_BY_NAME.get(camera_name) or {}
         screenshot_result = screenshot_manager.take_screenshot(
-            frame,
-            violating_persons,
-            camera_name=camera_name,
-            nvr_ip=cam_cfg.get("nvr_ip") or cam_cfg.get("ip"),
-            protect_id=cam_cfg.get("protect_id"),
-            use_optical_zoom=True,
+            frame, violating_persons, camera_name=camera_name
         )
         if screenshot_result:
             print(f"Screenshot saved: {screenshot_result['path']}")
