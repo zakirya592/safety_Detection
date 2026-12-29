@@ -106,10 +106,19 @@ PPE_INPUT_SIZE = 640
 # gloves/goggles are small — match ZakiryaNVR / glovesgoogle (larger imgsz)
 BOOTS_INPUT_SIZE = 960
 PPE_ITEM_CONFIDENCE = 0.25
-# Distant hands often score ~0.05–0.08; keep low but only after person association.
+# Collect glove/goggle candidates from this conf up…
 BOOTS_ITEM_CONFIDENCE = 0.21
-# Extra pad when linking glove/goggle boxes to a person (hands sit beside/below body).
-BOOTS_ASSOC_PAD = 1.20
+# …but only treat no_glove / no_goggles as a violation at this stronger score.
+# Weak hits (~0.22–0.23) are often light gloves or unreadable hands.
+MIN_NO_GLOVE_CONF = 0.35
+# Hands sit beside/below the body; keep a modest pad, not the old 1.20 spill.
+BOOTS_ASSOC_PAD = 0.45
+GLOVE_LABELS = {"glove", "gloves", "no_glove", "no_gloves"}
+# Person must be large enough for hands to be readable.
+HANDS_MIN_PERSON_HEIGHT = 110
+HANDS_MIN_PERSON_WIDTH = 42
+# Hand band starts below the chest so head/torso hits are ignored.
+HAND_BAND_TOP_RATIO = 0.28
 # Glove/goggle alarms only for stronger Person scores (blocks pedestal/machinery FPs ~0.39).
 MIN_PERSON_CONF_FOR_BOOTS_ALARM = 0.45
 
@@ -351,6 +360,58 @@ def _predict_boots_on_crop(crop, ox, oy, scale=1.0):
     return items
 
 
+def _hands_usable(person_box, frame_shape=None):
+    """True when the person is large enough and the hand band is in frame."""
+    x1, y1, x2, y2 = person_box
+    ph = y2 - y1
+    pw = x2 - x1
+    if ph < HANDS_MIN_PERSON_HEIGHT or pw < HANDS_MIN_PERSON_WIDTH:
+        return False
+    if frame_shape is None:
+        return True
+    frame_h = frame_shape[0]
+    hand_top = y1 + int(ph * HAND_BAND_TOP_RATIO)
+    if hand_top >= frame_h - 2:
+        return False
+    visible_bottom = min(y2, frame_h)
+    if (visible_bottom - max(hand_top, 0)) < ph * 0.35:
+        return False
+    return True
+
+
+def _in_hand_band(item_box, person_box):
+    """Keep glove hits that sit on this person's hands, not the head/chest."""
+    px1, py1, px2, py2 = person_box
+    ph = max(1, py2 - py1)
+    cy = (item_box[1] + item_box[3]) / 2.0
+    hand_top = py1 + ph * HAND_BAND_TOP_RATIO
+    hand_bot = py2 + ph * 0.22
+    return hand_top <= cy <= hand_bot
+
+
+def _boots_assoc_box(person_box, frame_shape):
+    if frame_shape is None:
+        return person_box
+    return _expand_box(person_box, frame_shape, BOOTS_ASSOC_PAD)
+
+
+def _boots_item_on_person(item, person_box, frame_shape=None):
+    """True when a glove/goggle box belongs to this person."""
+    assoc = _boots_assoc_box(person_box, frame_shape)
+    belongs = (
+        containment_ratio(item["box"], assoc) >= ITEM_CONTAINMENT_THRESHOLD
+        or _box_center_inside(item["box"], assoc)
+    )
+    if not belongs:
+        return False
+    if _label_in(item["label"], GLOVE_LABELS):
+        if not _hands_usable(person_box, frame_shape):
+            return False
+        if not _in_hand_band(item["box"], person_box):
+            return False
+    return True
+
+
 def _filter_boots_to_persons(boots_items, person_boxes, frame_shape=None):
     """Keep glove/goggle hits only when they belong to a real person box."""
     if not person_boxes or not boots_items:
@@ -363,15 +424,7 @@ def _filter_boots_to_persons(boots_items, person_boxes, frame_shape=None):
             continue
         matched = False
         for person_box in person_boxes:
-            assoc = (
-                _expand_box(person_box, frame_shape, BOOTS_ASSOC_PAD)
-                if frame_shape is not None
-                else person_box
-            )
-            if containment_ratio(item["box"], assoc) >= ITEM_CONTAINMENT_THRESHOLD:
-                matched = True
-                break
-            if _box_center_inside(item["box"], assoc):
+            if _boots_item_on_person(item, person_box, frame_shape):
                 matched = True
                 break
         if matched:
@@ -512,21 +565,26 @@ def _item_on_person(item, person_box, frame_shape=None):
         if item.get("source") == "boots":
             return False
         return _helmet_on_person(item["box"], person_box)
-    # Hands often sit beside/below the body — use a wider pad for gloves/goggles.
     if _label_in(label, GLOVE_POSITIVE | GLOVE_NEGATIVE | GOGGLES_POSITIVE | GOGGLES_NEGATIVE):
-        assoc = (
-            _expand_box(person_box, frame_shape, BOOTS_ASSOC_PAD)
-            if frame_shape is not None
-            else person_box
-        )
-        if containment_ratio(item["box"], assoc) >= ITEM_CONTAINMENT_THRESHOLD:
-            return True
-        return _box_center_inside(item["box"], assoc)
+        return _boots_item_on_person(item, person_box, frame_shape)
     return containment_ratio(item["box"], person_box) >= ITEM_CONTAINMENT_THRESHOLD
 
 
 def _item_status(positive_conf, negative_conf):
-    """Vest, gloves, and goggles: an explicit miss still wins."""
+    """Vest: an explicit miss still wins."""
+    if negative_conf > 0:
+        return "missing"
+    if positive_conf > 0:
+        return "present"
+    return "unknown"
+
+
+def _score_pair_status(positive_conf, negative_conf):
+    """Gloves and goggles: the higher score wins when both fire."""
+    if positive_conf > 0 and negative_conf > 0:
+        if positive_conf >= negative_conf:
+            return "present"
+        return "missing"
     if negative_conf > 0:
         return "missing"
     if positive_conf > 0:
@@ -589,6 +647,15 @@ def classify_person_ppe(person_box, item_detections, frame_shape=None):
         elif _label_in(label, GOGGLES_NEGATIVE):
             scores["goggles_neg"] = max(scores["goggles_neg"], confidence)
 
+    # Drop weak no_glove / no_goggles (light gloves / unreadable hands ~0.22–0.23)
+    if scores["glove_neg"] < MIN_NO_GLOVE_CONF:
+        scores["glove_neg"] = 0.0
+    if scores["goggles_neg"] < MIN_NO_GLOVE_CONF:
+        scores["goggles_neg"] = 0.0
+    # Hands not readable: do not keep a glove violation.
+    if not _hands_usable(person_box, frame_shape):
+        scores["glove_neg"] = 0.0
+
     if (
         scores["helmet_neg"] >= HELMET_NEGATIVE_MIN_CONFIDENCE
         and scores["helmet_neg"] > scores["helmet_pos"]
@@ -600,8 +667,8 @@ def classify_person_ppe(person_box, item_detections, frame_shape=None):
         helmet_status = "unknown"
 
     vest_status = _item_status(scores["vest_pos"], scores["vest_neg"])
-    glove_status = _item_status(scores["glove_pos"], scores["glove_neg"])
-    goggles_status = _item_status(scores["goggles_pos"], scores["goggles_neg"])
+    glove_status = _score_pair_status(scores["glove_pos"], scores["glove_neg"])
+    goggles_status = _score_pair_status(scores["goggles_pos"], scores["goggles_neg"])
 
     missing_details = []
     if helmet_status == "missing":
