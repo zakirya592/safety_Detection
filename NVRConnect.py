@@ -4,12 +4,15 @@ import time
 
 import cv2
 import numpy as np
+from dotenv import load_dotenv
 from ultralytics import YOLO
 
 from alarm import Alarm
 from screenshot import ScreenshotManager
 from detection_alert_db import save_detection_alerts_async
 from unifi_discover import fetch_snapshot_jpeg
+
+load_dotenv()
 
 # Initialize alarm
 alarm = Alarm()
@@ -101,6 +104,17 @@ ITEM_CONTAINMENT_THRESHOLD = 0.5
 
 # Performance optimization settings
 PROCESS_EVERY_N_FRAMES = 8
+# Always-on digital zoom for detection (1.30 = 30% closer). Live view stays full frame.
+# Set DEFAULT_DETECT_ZOOM=1.0 in .env to disable.
+try:
+    DEFAULT_DETECT_ZOOM = float(os.environ.get("DEFAULT_DETECT_ZOOM", "1.30"))
+except ValueError:
+    DEFAULT_DETECT_ZOOM = 1.30
+DEFAULT_DETECT_ZOOM = max(1.0, min(DEFAULT_DETECT_ZOOM, 3.0))
+print(
+    f"Detection default zoom: {DEFAULT_DETECT_ZOOM:.2f}x "
+    "(live view stays full frame)"
+)
 PERSON_INPUT_SIZE = 640
 PPE_INPUT_SIZE = 640
 # gloves/goggles are small — match ZakiryaNVR / glovesgoogle (larger imgsz)
@@ -300,6 +314,32 @@ def _dedupe_persons(person_detections):
         deduped.append(person_detections[best])
         used.update(group)
     return deduped
+
+
+def _center_zoom_crop(frame, zoom=None):
+    """
+    Center-crop for always-on digital zoom.
+    Returns (detect_frame, offset_x, offset_y). Offsets map zoomed boxes
+    back onto the original full frame.
+    """
+    if zoom is None:
+        zoom = DEFAULT_DETECT_ZOOM
+    if frame is None or zoom <= 1.0:
+        return frame, 0, 0
+
+    h, w = frame.shape[:2]
+    crop_w = max(1, int(round(w / float(zoom))))
+    crop_h = max(1, int(round(h / float(zoom))))
+    ox = max(0, (w - crop_w) // 2)
+    oy = max(0, (h - crop_h) // 2)
+    detect_frame = frame[oy:oy + crop_h, ox:ox + crop_w].copy()
+    if detect_frame.size == 0:
+        return frame, 0, 0
+    return detect_frame, ox, oy
+
+
+def _map_box_from_zoom(box, ox, oy):
+    return [box[0] + ox, box[1] + oy, box[2] + ox, box[3] + oy]
 
 
 def detect_persons(frame):
@@ -864,6 +904,9 @@ def process_frame(frame, camera_name, frame_count, person_tracker):
       1. Detect people with the PPE model (the only model that has Person).
       2. If nobody is found, skip PPE and keep waiting.
       3. If a person is found, run helmet/vest/gloves/goggles on that person only.
+
+    Detection runs on a default center zoom (DEFAULT_DETECT_ZOOM). Boxes are
+    mapped back so the live view and screenshots stay on the full frame.
     """
     annotated = frame
 
@@ -875,7 +918,8 @@ def process_frame(frame, camera_name, frame_count, person_tracker):
                     cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
         return annotated
 
-    person_detections = detect_persons(frame)
+    detect_frame, zoom_ox, zoom_oy = _center_zoom_crop(frame)
+    person_detections = detect_persons(detect_frame)
 
     if not person_detections:
         alarm.stop()
@@ -887,16 +931,16 @@ def process_frame(frame, camera_name, frame_count, person_tracker):
         return annotated
 
     item_detections = detect_ppe_for_persons(
-        frame, [person["box"] for person in person_detections]
+        detect_frame, [person["box"] for person in person_detections]
     )
 
     detected_persons = []
     for person in person_detections:
         status = classify_person_ppe(
-            person["box"], item_detections, frame_shape=frame.shape
+            person["box"], item_detections, frame_shape=detect_frame.shape
         )
         detected_persons.append({
-            "box": person["box"],
+            "box": _map_box_from_zoom(person["box"], zoom_ox, zoom_oy),
             "confidence": person["confidence"],
             "status": status,
         })
